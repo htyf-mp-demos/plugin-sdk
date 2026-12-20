@@ -1,0 +1,1861 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Text,
+  View,
+  TouchableOpacity,
+  ActivityIndicator,
+  ScrollView,
+  TextInput,
+  Alert,
+  Platform,
+  Share,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useRoute, type RouteProp } from '@react-navigation/native';
+import {
+  createTTS,
+  createStreamingTTS,
+  detectTtsModel,
+  saveAudioToFile,
+  saveAudioToContentUri,
+  saveTextToContentUri,
+  copyContentUriToCache,
+  shareAudioFile,
+  type TTSModelType,
+  type TtsGenerationOptions,
+} from 'react-native-sherpa-onnx/tts';
+import type {
+  TtsEngine,
+  StreamingTtsEngine,
+  TtsStreamController,
+} from 'react-native-sherpa-onnx/tts';
+import { getTtsCache, setTtsCache, clearTtsCache } from '../../engineCache';
+import { convertAudioToFormat } from 'react-native-sherpa-onnx/audio';
+import { ModelCategory } from '../../types/modelCategory';
+import {
+  fileModelPath,
+  getAssetPackPath,
+  listAssetModels,
+  listModelsAtPath,
+} from 'react-native-sherpa-onnx';
+import {
+  getAssetModelPath,
+  getFileModelPath,
+  getModelDisplayName,
+} from '../../modelConfig';
+import { getSizeHint, getQualityHint } from '../../utils/recommendedModels';
+import type { RootStackParamList } from '../../types/navigation';
+import {
+  DocumentDirectoryPath,
+  DownloadDirectoryPath,
+  mkdir,
+  unlink,
+  writeFile,
+  exists,
+} from '@dr.pogodin/react-native-fs';
+import Sound from 'react-native-sound';
+import * as DocumentPicker from '@react-native-documents/picker';
+import Ionicons from 'react-native-vector-icons/ionicons';
+import { styles } from './TTSScreen.styles';
+
+const PAD_PACK_NAME = 'sherpa_models';
+
+export default function TTSScreen() {
+  const route = useRoute<RouteProp<RootStackParamList, 'TTS'>>();
+  const routeModelId = route.params?.modelId;
+  const routeModelLocalPath = route.params?.modelLocalPath;
+
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [padModelIds, setPadModelIds] = useState<string[]>([]);
+  const [padModelsPath, setPadModelsPath] = useState<string | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [initResult, setInitResult] = useState<string | null>(null);
+  const [currentModelFolder, setCurrentModelFolder] = useState<string | null>(
+    null
+  );
+  const [detectedModels, setDetectedModels] = useState<
+    Array<{ type: TTSModelType; modelDir: string }>
+  >([]);
+  const [selectedModelType, setSelectedModelType] =
+    useState<TTSModelType | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [initializingModel, setInitializingModel] = useState<string | null>(
+    null
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [inputText, setInputText] = useState<string>('你好，世界！');
+  const [generatedAudio, setGeneratedAudio] = useState<{
+    samples: number[];
+    sampleRate: number;
+  } | null>(null);
+  const [generatedSubtitles, setGeneratedSubtitles] = useState<Array<{
+    text: string;
+    start: number;
+    end: number;
+  }> | null>(null);
+  const [subtitleEstimated, setSubtitleEstimated] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [streaming, setStreaming] = useState(false);
+  const [streamProgress, setStreamProgress] = useState<number | null>(null);
+  const [streamSampleCount, setStreamSampleCount] = useState(0);
+  const [modelInfo, setModelInfo] = useState<{
+    sampleRate: number;
+    numSpeakers: number;
+  } | null>(null);
+  const [savedAudioPath, setSavedAudioPath] = useState<string | null>(null);
+  const [savedSubtitlePath, setSavedSubtitlePath] = useState<string | null>(
+    null
+  );
+  const [saving, setSaving] = useState(false);
+  const [soundInstance, setSoundInstance] = useState<Sound | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loadingSound, setLoadingSound] = useState(false);
+  const [cachedPlaybackPath, setCachedPlaybackPath] = useState<string | null>(
+    null
+  );
+  const [cachedPlaybackSource, setCachedPlaybackSource] = useState<
+    string | null
+  >(null);
+
+  const TTS_NUM_THREADS = 2;
+
+  const getDisplayPath = (path: string) => {
+    try {
+      return decodeURIComponent(path);
+    } catch {
+      return path;
+    }
+  };
+
+  const getShareUrl = (path: string) => {
+    const decoded = getDisplayPath(path);
+    if (decoded.startsWith('content://') || decoded.startsWith('file://')) {
+      return decoded;
+    }
+    if (path.startsWith('content://') || path.startsWith('file://')) {
+      return path;
+    }
+    return Platform.OS === 'android' ? `file://${path}` : path;
+  };
+  const ttsEngineRef = useRef<TtsEngine | null>(null);
+  const currentModelFolderRef = useRef<string | null>(null);
+  const soundInstanceRef = useRef<Sound | null>(null);
+  const streamChunksRef = useRef<number[][]>([]);
+  const streamSampleRateRef = useRef<number | null>(null);
+  const streamControllerRef = useRef<TtsStreamController | null>(null);
+  const streamingTtsEngineRef = useRef<StreamingTtsEngine | null>(null);
+  const streamQueueRef = useRef<string[]>([]);
+  const streamInFlightRef = useRef(false);
+  const streamLastTextRef = useRef('');
+  const streamDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streamInitialScheduleRef = useRef(false);
+  const streamProcessSchedulePendingRef = useRef(false);
+  const streamProcessCallSourceRef = useRef<string>('');
+  useEffect(() => {
+    soundInstanceRef.current = soundInstance;
+  }, [soundInstance]);
+
+  // Load available models on mount
+  useEffect(() => {
+    loadAvailableModels();
+  }, []);
+
+  // If navigated from ModelsScreen, ensure the requested model is selectable
+  useEffect(() => {
+    if (!routeModelId) return;
+    setAvailableModels((prev) => (prev.includes(routeModelId) ? prev : [routeModelId, ...prev]));
+  }, [routeModelId]);
+
+  useEffect(() => {
+    currentModelFolderRef.current = currentModelFolder;
+  }, [currentModelFolder]);
+
+  // Restore persisted TTS instance when entering the screen (do not release on unmount)
+  useEffect(() => {
+    const cached = getTtsCache();
+    if (cached.engine != null && cached.modelFolder != null) {
+      ttsEngineRef.current = cached.engine;
+      setCurrentModelFolder(cached.modelFolder);
+      setDetectedModels(cached.detectedModels);
+      setSelectedModelType(cached.selectedModelType);
+      setModelInfo(cached.modelInfo);
+      setInitResult(
+        `已初始化：${getModelDisplayName(
+          cached.modelFolder
+        )}\nDetected models: ${cached.detectedModels
+          .map((m) => m.type)
+          .join(', ')}`
+      );
+    }
+  }, []);
+
+  // On unmount: release sound and streaming engine; do NOT destroy the batch TTS engine (it stays in cache)
+  useEffect(() => {
+    return () => {
+      if (soundInstanceRef.current) {
+        soundInstanceRef.current.release();
+      }
+      const controller = streamControllerRef.current;
+      if (controller) {
+        controller.cancel().catch(() => {});
+        streamControllerRef.current = null;
+      }
+      const streamingEngine = streamingTtsEngineRef.current;
+      if (streamingEngine) {
+        streamingEngine.stopPcmPlayer().catch(() => {});
+        streamingEngine.destroy().catch(() => {});
+        streamingTtsEngineRef.current = null;
+      }
+    };
+  }, []);
+
+  const resetStreamingState = useCallback(
+    (clearBuffer = true, options?: { resetScheduleRef?: boolean }) => {
+      const controller = streamControllerRef.current;
+      if (controller) {
+        controller.cancel().catch(() => {});
+        streamControllerRef.current = null;
+      }
+      const streamingEngine = streamingTtsEngineRef.current;
+      if (streamingEngine) {
+        streamingEngine.stopPcmPlayer().catch(() => {});
+        streamingEngine.destroy().catch(() => {});
+        streamingTtsEngineRef.current = null;
+      }
+      streamQueueRef.current = [];
+      streamInFlightRef.current = false;
+      streamLastTextRef.current = '';
+      if (options?.resetScheduleRef !== false) {
+        streamInitialScheduleRef.current = false;
+      }
+      streamProcessSchedulePendingRef.current = false;
+      if (streamDebounceRef.current) {
+        clearTimeout(streamDebounceRef.current);
+        streamDebounceRef.current = null;
+      }
+      if (clearBuffer) {
+        streamChunksRef.current = [];
+        streamSampleRateRef.current = null;
+        setStreamSampleCount(0);
+      }
+      setStreamProgress(null);
+      setStreaming(false);
+    },
+    []
+  );
+
+  const buildStreamedAudio = useCallback(() => {
+    const chunks = streamChunksRef.current;
+    if (chunks.length === 0) {
+      return null;
+    }
+    const total = chunks.reduce((sum, part) => sum + part.length, 0);
+    const combined = new Array<number>(total);
+    let offset = 0;
+    for (const part of chunks) {
+      for (let i = 0; i < part.length; i += 1) {
+        combined[offset + i] = part[i] as number;
+      }
+      offset += part.length;
+    }
+    const sampleRate =
+      streamSampleRateRef.current ?? modelInfo?.sampleRate ?? 16000;
+    return { samples: combined, sampleRate };
+  }, [modelInfo?.sampleRate]);
+
+  const getSynthesisOptions = useCallback((): TtsGenerationOptions => {
+    return { sid: 0, speed: 1.0 };
+  }, []);
+
+  const processStreamQueue = useCallback(async () => {
+    if (streamInFlightRef.current) {
+      return;
+    }
+    const engine = streamingTtsEngineRef.current;
+    if (!engine) {
+      return;
+    }
+    streamInFlightRef.current = true;
+    const nextText = streamQueueRef.current.shift();
+    if (!nextText?.trim()) {
+      streamInFlightRef.current = false;
+      return;
+    }
+
+    let options: TtsGenerationOptions;
+    try {
+      options = getSynthesisOptions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未知错误';
+      setError(msg);
+      return;
+    }
+
+    try {
+      const controller = await engine.generateSpeechStream(nextText, options, {
+        onChunk: (chunk) => {
+          streamSampleRateRef.current = chunk.sampleRate;
+          if (chunk.samples.length > 0) {
+            streamingTtsEngineRef.current?.writePcmChunk(chunk.samples);
+          }
+          streamChunksRef.current.push(chunk.samples);
+          setStreamSampleCount((prev) => prev + chunk.samples.length);
+          setStreamProgress(chunk.progress);
+        },
+        onEnd: (event) => {
+          streamInFlightRef.current = false;
+          streamControllerRef.current = null;
+          if (event.cancelled) {
+            const eng = streamingTtsEngineRef.current;
+            if (eng) {
+              eng.stopPcmPlayer().catch(() => {});
+              eng.destroy().catch(() => {});
+            }
+            streamingTtsEngineRef.current = null;
+            setStreamProgress(null);
+            setStreaming(false);
+            const audio = buildStreamedAudio();
+            if (audio) setGeneratedAudio(audio);
+          } else {
+            setStreamProgress(null);
+            streamProcessCallSourceRef.current = 'onEnd';
+            processStreamQueue().catch((err) => {
+              console.warn('processStreamQueue:', err);
+            });
+          }
+        },
+        onError: (event) => {
+          streamInFlightRef.current = false;
+          streamControllerRef.current = null;
+          const eng = streamingTtsEngineRef.current;
+          if (eng) {
+            eng.stopPcmPlayer().catch(() => {});
+            eng.destroy().catch(() => {});
+          }
+          streamingTtsEngineRef.current = null;
+          setError(event.message);
+          setStreamProgress(null);
+          setStreaming(false);
+        },
+      });
+      streamControllerRef.current = controller;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未知错误';
+      streamInFlightRef.current = false;
+      setError(msg);
+      setStreaming(false);
+    }
+  }, [getSynthesisOptions, buildStreamedAudio]);
+
+  const enqueueStreamingText = useCallback(
+    (text: string) => {
+      const trimmed = text;
+      const lastText = streamLastTextRef.current;
+      if (trimmed.startsWith(lastText)) {
+        const delta = trimmed.slice(lastText.length);
+        if (!delta.trim()) return;
+        streamLastTextRef.current = trimmed;
+        streamQueueRef.current.push(delta);
+        streamProcessCallSourceRef.current = 'enqueueStreamingText';
+        processStreamQueue().catch((err) => {
+          console.warn('processStreamQueue:', err);
+        });
+      } else {
+        streamLastTextRef.current = trimmed;
+      }
+    },
+    [processStreamQueue]
+  );
+
+  useEffect(() => {
+    if (!streaming) {
+      if (streamDebounceRef.current) {
+        clearTimeout(streamDebounceRef.current);
+        streamDebounceRef.current = null;
+      }
+      return;
+    }
+    if (streamDebounceRef.current) clearTimeout(streamDebounceRef.current);
+    streamDebounceRef.current = setTimeout(() => {
+      enqueueStreamingText(inputText);
+    }, 400);
+    return () => {
+      if (streamDebounceRef.current) {
+        clearTimeout(streamDebounceRef.current);
+        streamDebounceRef.current = null;
+      }
+    };
+  }, [streaming, inputText, enqueueStreamingText]);
+
+  const loadAvailableModels = async () => {
+    console.error('TTSScreen: loadAvailableModels', routeModelLocalPath);
+    setLoadingModels(true);
+    setError(null);
+    try {
+      const assetModels = await listAssetModels();
+      const ttsFolders = assetModels
+        .filter((model) => model.hint === 'tts')
+        .map((model) => model.folder);
+
+      // PAD (Play Asset Delivery) or filesystem models: prefer real PAD path, fallback to DocumentDirectoryPath/models
+      let padFolders: string[] = [];
+      let resolvedPadPath: string | null = null;
+      try {
+        const padPathFromNative = await getAssetPackPath(PAD_PACK_NAME);
+        const fallbackPath = `${DocumentDirectoryPath}/models`;
+        const padPath = padPathFromNative ?? fallbackPath;
+        const padResults = await listModelsAtPath(padPath);
+        padFolders = (padResults || [])
+          .filter((m) => m.hint === 'tts')
+          .map((m) => m.folder);
+        if (padFolders.length > 0) {
+          resolvedPadPath = padPath;
+        }
+      } catch (e) {
+        console.warn('TTSScreen: PAD/listModelsAtPath failed', e);
+        padFolders = [];
+      }
+      setPadModelsPath(resolvedPadPath);
+      setPadModelIds(padFolders);
+
+      // Merge: PAD folders, then bundled asset folders (no duplicates)
+      const combined = [
+        ...padFolders,
+        ...ttsFolders.filter((f) => !padFolders.includes(f)),
+      ];
+
+      setAvailableModels(combined);
+
+      if (combined.length === 0) {
+        setError(
+          '未找到 TTS 模型，请使用打包资源或 PAD 模型，详见 TTS_MODEL_SETUP.md'
+        );
+      }
+    } catch (err) {
+      console.error('TTSScreen: Failed to load models:', err);
+      setError('加载可用模型失败');
+      setAvailableModels([]);
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  const handleInitialize = async (modelFolder: string) => {
+    setLoading(true);
+    setInitializingModel(modelFolder);
+    setError(null);
+    setInitResult(null);
+    setDetectedModels([]);
+    setSelectedModelType(null);
+    setModelInfo(null);
+    setGeneratedAudio(null);
+    setGeneratedSubtitles(null);
+    setSubtitleEstimated(true);
+    setSavedAudioPath(null);
+    setSavedSubtitlePath(null);
+    setCachedPlaybackPath(null);
+    setCachedPlaybackSource(null);
+    if (streaming) {
+      resetStreamingState(true);
+    }
+    if (soundInstance) {
+      soundInstance.release();
+      setSoundInstance(null);
+      setIsPlaying(false);
+    }
+
+    try {
+      const previous = ttsEngineRef.current;
+      if (previous) {
+        await previous.destroy();
+        ttsEngineRef.current = null;
+        clearTtsCache();
+      }
+
+      const useFilePath = padModelIds.includes(modelFolder);
+      const useRoutedLocalPath =
+        routeModelId != null &&
+        routeModelLocalPath != null &&
+        modelFolder === routeModelId;
+      const modelPath = useRoutedLocalPath
+        ? fileModelPath(routeModelLocalPath)
+        : useFilePath
+          ? padModelIds.includes(modelFolder) && padModelsPath
+            ? getFileModelPath(modelFolder, undefined, padModelsPath)
+            : getFileModelPath(modelFolder, ModelCategory.Tts)
+          : getAssetModelPath(modelFolder);
+
+      let engine: TtsEngine;
+      try {
+        engine = await new Promise((resolve, reject) => {
+          setTimeout(() => {
+            createTTS({
+              modelPath,
+              numThreads: TTS_NUM_THREADS,
+              debug: false,
+            })
+              .then(resolve)
+              .catch(reject);
+          }, 50);
+        });
+      } catch (initErr) {
+        console.warn(
+          'Initial createTTS failed, retrying with fewer threads',
+          initErr
+        );
+        engine = await createTTS({
+          modelPath,
+          numThreads: 1,
+          debug: false,
+        });
+      }
+
+      const detectResult = await detectTtsModel(modelPath);
+      const normalizedDetected =
+        detectResult.success && detectResult.detectedModels?.length
+          ? detectResult.detectedModels.map((m) => ({
+              ...m,
+              type: m.type as TTSModelType,
+            }))
+          : ([
+              { type: 'vits' as TTSModelType, modelDir: modelFolder },
+            ] as Array<{
+              type: TTSModelType;
+              modelDir: string;
+            }>);
+      const firstType =
+        (detectResult.modelType as TTSModelType) ??
+        normalizedDetected[0]?.type ??
+        null;
+
+      let modelInfoValue: { sampleRate: number; numSpeakers: number } | null =
+        null;
+      try {
+        const info = await engine.getModelInfo();
+        if (
+          info &&
+          typeof info.sampleRate === 'number' &&
+          typeof info.numSpeakers === 'number'
+        ) {
+          modelInfoValue = {
+            sampleRate: info.sampleRate,
+            numSpeakers: info.numSpeakers,
+          };
+        }
+      } catch {
+        // leave modelInfoValue null
+      }
+      ttsEngineRef.current = engine;
+      setDetectedModels(normalizedDetected);
+      setCurrentModelFolder(modelFolder);
+      setSelectedModelType(firstType);
+      setModelInfo(modelInfoValue);
+      setInitResult(
+        `已初始化：${getModelDisplayName(
+          modelFolder
+        )}\nDetected models: ${normalizedDetected
+          .map((m) => m.type)
+          .join(', ')}`
+      );
+      setTtsCache(
+        engine,
+        modelFolder,
+        normalizedDetected,
+        firstType,
+        modelInfoValue
+      );
+
+      setGeneratedAudio(null);
+      setGeneratedSubtitles(null);
+      setSubtitleEstimated(true);
+    } catch (err) {
+      console.error('TTS Initialization error:', err);
+
+      let errorMessage = '未知错误';
+      if (err instanceof Error) {
+        errorMessage = err.message;
+        if ('code' in err) {
+          errorMessage = `[${err.code}] ${errorMessage}`;
+        }
+        if (err.stack) {
+          console.error('Stack trace:', err.stack);
+        }
+      } else if (typeof err === 'object' && err !== null) {
+        const errorObj = err as any;
+        errorMessage =
+          errorObj.message ||
+          errorObj.userInfo?.NSLocalizedDescription ||
+          JSON.stringify(err);
+        if (errorObj.code) {
+          errorMessage = `[${errorObj.code}] ${errorMessage}`;
+        }
+      }
+
+      setError(errorMessage);
+      setInitResult(
+        `初始化失败：${errorMessage}\n\n错误已上报，我们将在下次应用更新中尽快修复。`
+      );
+    } finally {
+      setLoading(false);
+      setInitializingModel(null);
+    }
+  };
+
+  const handleGenerate = async () => {
+    if (!currentModelFolder) {
+      setError('请先初始化模型');
+      return;
+    }
+
+    if (!selectedModelType) {
+      setError('请先选择模型类型');
+      return;
+    }
+
+    if (!inputText.trim()) {
+      setError('请输入要合成的文字');
+      return;
+    }
+
+    setGenerating(true);
+    setError(null);
+    setGeneratedAudio(null);
+    setGeneratedSubtitles(null);
+    setSubtitleEstimated(true);
+    setSavedAudioPath(null);
+    setSavedSubtitlePath(null);
+    setCachedPlaybackPath(null);
+    setCachedPlaybackSource(null);
+    if (streaming) {
+      resetStreamingState(true);
+    }
+    if (soundInstance) {
+      soundInstance.release();
+      setSoundInstance(null);
+      setIsPlaying(false);
+    }
+
+    const engine = ttsEngineRef.current;
+    if (!engine) {
+      setError('TTS 引擎未初始化');
+      return;
+    }
+    try {
+      const options = getSynthesisOptions();
+      const result = await engine.generateSpeech(inputText, options);
+
+      setGeneratedAudio(result);
+      Alert.alert(
+        '成功',
+        `已生成 ${result.samples.length} 个采样，${result.sampleRate} Hz`
+      );
+    } catch (err) {
+      console.error('TTS Generation error:', err);
+
+      let errorMessage = '未知错误';
+      if (err instanceof Error) {
+        errorMessage = err.message;
+        if ('code' in err) {
+          errorMessage = `[${err.code}] ${errorMessage}`;
+        }
+      } else if (typeof err === 'object' && err !== null) {
+        const errorObj = err as any;
+        errorMessage =
+          errorObj.message ||
+          errorObj.userInfo?.NSLocalizedDescription ||
+          JSON.stringify(err);
+        if (errorObj.code) {
+          errorMessage = `[${errorObj.code}] ${errorMessage}`;
+        }
+      }
+
+      setError(errorMessage);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleGenerateWithTimestamps = async () => {
+    if (!currentModelFolder) {
+      setError('请先初始化模型');
+      return;
+    }
+
+    if (!selectedModelType) {
+      setError('请先选择模型类型');
+      return;
+    }
+
+    if (!inputText.trim()) {
+      setError('请输入要合成的文字');
+      return;
+    }
+
+    setGenerating(true);
+    setError(null);
+    setGeneratedAudio(null);
+    setGeneratedSubtitles(null);
+    setSubtitleEstimated(true);
+    setSavedAudioPath(null);
+    setSavedSubtitlePath(null);
+    setCachedPlaybackPath(null);
+    setCachedPlaybackSource(null);
+    if (streaming) {
+      resetStreamingState(true);
+    }
+    if (soundInstance) {
+      soundInstance.release();
+      setSoundInstance(null);
+      setIsPlaying(false);
+    }
+
+    const engine = ttsEngineRef.current;
+    if (!engine) {
+      setError('TTS 引擎未初始化');
+      setGenerating(false);
+      return;
+    }
+    try {
+      const options = getSynthesisOptions();
+      const result = await engine.generateSpeechWithTimestamps(
+        inputText,
+        options
+      );
+
+      setGeneratedAudio({
+        samples: result.samples,
+        sampleRate: result.sampleRate,
+      });
+      setGeneratedSubtitles(result.subtitles);
+      setSubtitleEstimated(result.estimated);
+      Alert.alert(
+        '成功',
+        `已生成 ${result.samples.length} 个采样，${result.sampleRate} Hz`
+      );
+    } catch (err) {
+      console.error('TTS Generation error:', err);
+
+      let errorMessage = '未知错误';
+      if (err instanceof Error) {
+        errorMessage = err.message;
+        if ('code' in err) {
+          errorMessage = `[${err.code}] ${errorMessage}`;
+        }
+      } else if (typeof err === 'object' && err !== null) {
+        const errorObj = err as any;
+        errorMessage =
+          errorObj.message ||
+          errorObj.userInfo?.NSLocalizedDescription ||
+          JSON.stringify(err);
+        if (errorObj.code) {
+          errorMessage = `[${errorObj.code}] ${errorMessage}`;
+        }
+      }
+
+      setError(errorMessage);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleStartStreaming = async () => {
+    if (streamInitialScheduleRef.current) {
+      return;
+    }
+    streamInitialScheduleRef.current = true;
+
+    if (!currentModelFolder) {
+      setError('请先初始化模型');
+      streamInitialScheduleRef.current = false;
+      return;
+    }
+
+    if (!inputText.trim()) {
+      setError('请输入要合成的文字');
+      streamInitialScheduleRef.current = false;
+      return;
+    }
+
+    if (streaming) {
+      streamInitialScheduleRef.current = false;
+      return;
+    }
+
+    setError(null);
+    setGeneratedAudio(null);
+    setGeneratedSubtitles(null);
+    setSubtitleEstimated(true);
+    setSavedAudioPath(null);
+    setSavedSubtitlePath(null);
+    setCachedPlaybackPath(null);
+    setCachedPlaybackSource(null);
+    resetStreamingState(true, { resetScheduleRef: false });
+    // Do NOT set streaming=true here: the useEffect would start a 400ms debounce and
+    // enqueueStreamingText(inputText) could run before we set streamLastTextRef below,
+    // causing a duplicate processStreamQueue. Set streaming only after queue + ref are set.
+    if (soundInstance) {
+      soundInstance.release();
+      setSoundInstance(null);
+      setIsPlaying(false);
+    }
+
+    const useFilePath = padModelIds.includes(currentModelFolder);
+    const useRoutedLocalPath =
+      routeModelId != null &&
+      routeModelLocalPath != null &&
+      currentModelFolder === routeModelId;
+    const modelPath = useRoutedLocalPath
+      ? fileModelPath(routeModelLocalPath)
+      : useFilePath
+        ? padModelsPath
+          ? getFileModelPath(currentModelFolder, undefined, padModelsPath)
+          : getFileModelPath(currentModelFolder, ModelCategory.Tts)
+        : getAssetModelPath(currentModelFolder);
+
+    try {
+      let streamingEngine: StreamingTtsEngine;
+      try {
+        streamingEngine = await createStreamingTTS({
+          modelPath,
+          numThreads: TTS_NUM_THREADS,
+          debug: false,
+        });
+      } catch (initErr) {
+        console.warn(
+          'createStreamingTTS failed, retrying with fewer threads',
+          initErr
+        );
+        streamingEngine = await createStreamingTTS({
+          modelPath,
+          numThreads: 1,
+          debug: false,
+        });
+      }
+
+      streamingTtsEngineRef.current = streamingEngine;
+      const sampleRate = await streamingEngine.getSampleRate();
+      await streamingEngine.startPcmPlayer(sampleRate, 1);
+
+      streamChunksRef.current = [];
+      streamSampleRateRef.current = null;
+      streamQueueRef.current = [inputText.trim()];
+      streamLastTextRef.current = inputText.trim();
+      streamInFlightRef.current = false;
+
+      setStreaming(true);
+      setStreamProgress(0);
+      setStreamSampleCount(0);
+      if (!streamProcessSchedulePendingRef.current) {
+        streamProcessSchedulePendingRef.current = true;
+        setTimeout(() => {
+          streamProcessSchedulePendingRef.current = false;
+          streamProcessCallSourceRef.current =
+            'handleStartStreaming-setTimeout';
+          processStreamQueue();
+        }, 0);
+      }
+    } catch (err) {
+      streamInitialScheduleRef.current = false;
+      streamProcessSchedulePendingRef.current = false;
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      setError(errorMessage);
+      setStreamProgress(null);
+      setStreaming(false);
+      streamingTtsEngineRef.current = null;
+      streamControllerRef.current = null;
+    }
+  };
+
+  const handleCancelStreaming = async () => {
+    if (!streaming) {
+      return;
+    }
+    try {
+      const controller = streamControllerRef.current;
+      if (controller) {
+        await controller.cancel();
+      }
+    } catch (err) {
+      console.warn('Failed to cancel streaming:', err);
+    } finally {
+      const streamedAudio = buildStreamedAudio();
+      if (streamedAudio) {
+        setGeneratedAudio(streamedAudio);
+      }
+      resetStreamingState(false);
+    }
+  };
+
+  const pickSaveDirectory = async () => {
+    let directoryPath: string | null = null;
+    let directoryUri: string | null = null;
+
+    try {
+      const picked = await DocumentPicker.pickDirectory();
+      if (picked?.uri) {
+        if (picked.uri.startsWith('file://')) {
+          directoryPath = decodeURI(picked.uri.replace('file://', ''));
+        } else if (picked.uri.startsWith('content://')) {
+          directoryUri = picked.uri;
+        }
+      }
+    } catch (pickerErr) {
+      const isCancel = (DocumentPicker as any).isCancel?.(pickerErr);
+      if (!isCancel) {
+        console.warn('Directory picker error:', pickerErr);
+      }
+    }
+
+    return { directoryPath, directoryUri };
+  };
+
+  const getFallbackDirectory = () => {
+    if (Platform.OS === 'android' && DownloadDirectoryPath) {
+      return DownloadDirectoryPath;
+    }
+    return DocumentDirectoryPath;
+  };
+
+  const showFallbackNotice = () => {
+    Alert.alert('提示',
+      '所选存储位置无法直接写入，文件将保存到默认目录。'
+    );
+  };
+
+  const saveAudioWithData = async (audio: {
+    samples: number[];
+    sampleRate: number;
+  }) => {
+    if (!audio.samples.length) {
+      Alert.alert('错误', '没有可保存的音频。');
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+
+    try {
+      const timestamp = Date.now();
+      const ext = 'wav';
+      const filename = `tts_${timestamp}.${ext}`;
+
+      const { directoryPath, directoryUri } = await pickSaveDirectory();
+
+      if (directoryUri) {
+        if (ext !== 'wav') {
+          Alert.alert(
+            '格式不支持',
+            '通过 content URI 保存非 WAV 格式不受支持，已改为保存 WAV。'
+          );
+        }
+        const savedUri = await saveAudioToContentUri(
+          audio,
+          directoryUri,
+          `tts_${timestamp}.wav`
+        );
+        setSavedAudioPath(savedUri);
+        setCachedPlaybackPath(null);
+        setCachedPlaybackSource(null);
+
+        Alert.alert('成功', `音频已保存至：\n${getDisplayPath(savedUri)}`);
+        return;
+      }
+
+      const targetDirectory = directoryPath ?? getFallbackDirectory();
+      if (!directoryPath) {
+        showFallbackNotice();
+      }
+
+      await mkdir(targetDirectory);
+      if (ext === 'wav') {
+        const filePath = `${targetDirectory}/${filename}`;
+        // Save audio to file (WAV)
+        const savedPath = await saveAudioToFile(audio, filePath);
+        setSavedAudioPath(savedPath);
+        setCachedPlaybackPath(null);
+        setCachedPlaybackSource(null);
+
+        Alert.alert('成功', `音频已保存至：\n${getDisplayPath(savedPath)}`);
+      } else {
+        // Save as WAV first, then convert to requested format
+        const tempWav = `${targetDirectory}/tts_${timestamp}.wav`;
+        await saveAudioToFile(audio, tempWav);
+        const targetPath = `${targetDirectory}/tts_${timestamp}.${ext}`;
+        try {
+          await convertAudioToFormat(tempWav, targetPath, ext);
+          setSavedAudioPath(targetPath);
+          setCachedPlaybackPath(null);
+          setCachedPlaybackSource(null);
+          // Remove temporary WAV
+          try {
+            await unlink(tempWav);
+          } catch {}
+          Alert.alert(
+            '成功',
+            `Audio saved to:\n${getDisplayPath(targetPath)}`
+          );
+        } catch (convErr) {
+          // Conversion failed: fall back to WAV
+          console.warn('Conversion failed, saved WAV at', tempWav, convErr);
+          setSavedAudioPath(tempWav);
+          setCachedPlaybackPath(null);
+          setCachedPlaybackSource(null);
+          Alert.alert(
+            '部分成功',
+            `Conversion failed; WAV saved to:\n${getDisplayPath(tempWav)}`
+          );
+        }
+      }
+    } catch (err) {
+      console.error('Save audio error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      setError(`保存音频失败：${errorMessage}`);
+      Alert.alert('错误', `保存音频失败：${errorMessage}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveAudio = async () => {
+    if (!generatedAudio) {
+      Alert.alert('错误', '没有可保存的音频，请先生成语音。');
+      return;
+    }
+    await saveAudioWithData(generatedAudio);
+  };
+
+  // Temporary save helper used by quick-save UI
+  const handleSaveTemporary = async () => {
+    if (!generatedAudio) {
+      Alert.alert('错误', '没有可保存的音频，请先生成语音。');
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+
+    try {
+      const timestamp = Date.now();
+      const ext = 'wav';
+      const directoryPath = DocumentDirectoryPath;
+      await mkdir(directoryPath);
+
+      if (ext === 'wav') {
+        const filename = `tts_${timestamp}.wav`;
+        const filePath = `${directoryPath}/${filename}`;
+        const savedPath = await saveAudioToFile(generatedAudio, filePath);
+        setSavedAudioPath(savedPath);
+        setCachedPlaybackPath(null);
+        setCachedPlaybackSource(null);
+
+        Alert.alert('成功', `音频已保存至：\n${getDisplayPath(savedPath)}`);
+      } else {
+        // Save WAV first then convert
+        const tempWav = `${directoryPath}/tts_${timestamp}.wav`;
+        await saveAudioToFile(generatedAudio, tempWav);
+        const targetPath = `${directoryPath}/tts_${timestamp}.${ext}`;
+        try {
+          await convertAudioToFormat(tempWav, targetPath, ext);
+          setSavedAudioPath(targetPath);
+          setCachedPlaybackPath(null);
+          setCachedPlaybackSource(null);
+          try {
+            await unlink(tempWav);
+          } catch {}
+          Alert.alert(
+            '成功',
+            `Audio saved to:\n${getDisplayPath(targetPath)}`
+          );
+        } catch (convErr) {
+          console.warn('Conversion failed, WAV saved at', tempWav, convErr);
+          setSavedAudioPath(tempWav);
+          setCachedPlaybackPath(null);
+          setCachedPlaybackSource(null);
+          Alert.alert(
+            '部分成功',
+            `Conversion failed; WAV saved to:\n${getDisplayPath(tempWav)}`
+          );
+        }
+      }
+    } catch (err) {
+      console.error('Save audio error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      setError(`保存音频失败：${errorMessage}`);
+      Alert.alert('错误', `保存音频失败：${errorMessage}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const formatSrtTimestamp = (seconds: number) => {
+    const safeSeconds = Math.max(0, seconds);
+    const totalMs = Math.round(safeSeconds * 1000);
+    const ms = totalMs % 1000;
+    const totalSeconds = Math.floor(totalMs / 1000);
+    const s = totalSeconds % 60;
+    const totalMinutes = Math.floor(totalSeconds / 60);
+    const m = totalMinutes % 60;
+    const h = Math.floor(totalMinutes / 60);
+
+    const pad = (value: number, size = 2) => `${value}`.padStart(size, '0');
+    return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
+  };
+
+  const buildSrtContent = (
+    subtitles: Array<{ text: string; start: number; end: number }>
+  ) => {
+    return subtitles
+      .map((item, index) => {
+        const start = formatSrtTimestamp(item.start);
+        const end = formatSrtTimestamp(item.end);
+        const text = item.text.trim() || '...';
+        return `${index + 1}\n${start} --> ${end}\n${text}`;
+      })
+      .join('\n\n');
+  };
+
+  const handleShareSrt = async () => {
+    if (!generatedSubtitles || generatedSubtitles.length === 0) {
+      Alert.alert(
+        '错误',
+        '暂无字幕，请先使用「生成并带时间戳」生成。'
+      );
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+
+    try {
+      const timestamp = Date.now();
+      const filename = `tts_${timestamp}.srt`;
+      const directoryPath = DocumentDirectoryPath;
+
+      await mkdir(directoryPath);
+      const filePath = `${directoryPath}/${filename}`;
+
+      const srtContent = buildSrtContent(generatedSubtitles);
+      await writeFile(filePath, srtContent, 'utf8');
+      setSavedSubtitlePath(filePath);
+
+      const shareUrl = getShareUrl(filePath);
+      if (Platform.OS === 'android') {
+        await shareAudioFile(shareUrl, 'application/x-subrip');
+      } else {
+        await Share.share({
+        title: '分享 TTS 字幕',
+          message: 'TTS subtitles file',
+          url: shareUrl,
+        });
+      }
+    } catch (err) {
+      console.error('Export SRT error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      setError(`导出 SRT 失败：${errorMessage}`);
+      Alert.alert('错误', `导出 SRT 失败：${errorMessage}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSrtToFolder = async () => {
+    if (!generatedSubtitles || generatedSubtitles.length === 0) {
+      Alert.alert(
+        '错误',
+        '暂无字幕，请先使用「生成并带时间戳」生成。'
+      );
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+
+    try {
+      const timestamp = Date.now();
+      const filename = `tts_${timestamp}.srt`;
+
+      const { directoryPath, directoryUri } = await pickSaveDirectory();
+
+      const srtContent = buildSrtContent(generatedSubtitles);
+
+      if (directoryUri) {
+        const savedUri = await saveTextToContentUri(
+          srtContent,
+          directoryUri,
+          filename,
+          'application/x-subrip'
+        );
+        setSavedSubtitlePath(savedUri);
+        Alert.alert(
+          'Success',
+          `字幕已保存至：\n${getDisplayPath(savedUri)}`
+        );
+        return;
+      }
+
+      const targetDirectory = directoryPath ?? getFallbackDirectory();
+      if (!directoryPath) {
+        showFallbackNotice();
+      }
+
+      await mkdir(targetDirectory);
+      const filePath = `${targetDirectory}/${filename}`;
+
+      await writeFile(filePath, srtContent, 'utf8');
+      setSavedSubtitlePath(filePath);
+
+      Alert.alert(
+        '成功',
+        `字幕已保存至：\n${getDisplayPath(filePath)}`
+      );
+    } catch (err) {
+      console.error('Save SRT error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      setError(`保存 SRT 失败：${errorMessage}`);
+      Alert.alert('错误', `保存 SRT 失败：${errorMessage}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePlayAudio = async () => {
+    if (!savedAudioPath) {
+      Alert.alert('错误', '未保存音频文件，请先保存音频。');
+      return;
+    }
+
+    try {
+      if (soundInstance && isPlaying) {
+        soundInstance.pause(() => setIsPlaying(false));
+        return;
+      }
+
+      if (soundInstance && !isPlaying) {
+        soundInstance.play((success) => {
+          setIsPlaying(false);
+          if (!success) {
+            Alert.alert('错误', '播放失败');
+          }
+        });
+        setIsPlaying(true);
+        return;
+      }
+
+      setLoadingSound(true);
+      Sound.setCategory('Playback');
+
+      let playbackPath = savedAudioPath;
+      if (savedAudioPath.startsWith('content://')) {
+        const cacheName = `tts_playback_${Date.now()}.wav`;
+        if (
+          cachedPlaybackPath &&
+          cachedPlaybackSource === savedAudioPath &&
+          (await exists(cachedPlaybackPath))
+        ) {
+          playbackPath = cachedPlaybackPath;
+        } else {
+          const cachedPath = await copyContentUriToCache(
+            savedAudioPath,
+            cacheName
+          );
+          setCachedPlaybackPath(cachedPath);
+          setCachedPlaybackSource(savedAudioPath);
+          playbackPath = cachedPath;
+        }
+      }
+
+      const sound = new Sound(playbackPath, '', (loadError) => {
+        setLoadingSound(false);
+        if (loadError) {
+          console.error('Failed to load sound:', loadError);
+          Alert.alert('错误', '加载音频文件失败');
+          return;
+        }
+
+        setSoundInstance(sound);
+        sound.play((success) => {
+          setIsPlaying(false);
+          if (!success) {
+            Alert.alert('错误', '播放失败');
+          }
+          sound.release();
+          setSoundInstance(null);
+        });
+        setIsPlaying(true);
+      });
+    } catch (err) {
+      console.error('Play audio error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      Alert.alert('错误', `播放音频失败：${errorMessage}`);
+    }
+  };
+
+  const handleStopAudio = async () => {
+    try {
+      if (soundInstance) {
+        soundInstance.stop(() => {
+          setIsPlaying(false);
+        });
+      }
+    } catch (err) {
+      console.error('Stop audio error:', err);
+    }
+  };
+
+  const handleShareAudio = async () => {
+    if (!savedAudioPath) {
+      Alert.alert('错误', '未保存音频文件，请先保存音频。');
+      return;
+    }
+
+    try {
+      const existsResult = await exists(savedAudioPath);
+      if (!existsResult && !savedAudioPath.startsWith('content://')) {
+        Alert.alert('错误', '已保存的音频文件未找到。');
+        return;
+      }
+
+      const shareUrl = getShareUrl(savedAudioPath);
+
+      // We use WAV for saved files.
+      const mimeType = 'audio/wav';
+
+      if (Platform.OS === 'android') {
+        await shareAudioFile(shareUrl, mimeType);
+        return;
+      }
+
+      await Share.share({
+        title: '分享 TTS 音频',
+        message: 'TTS audio file',
+        url: shareUrl,
+      });
+    } catch (err) {
+      console.error('Share audio error:', err);
+      const errorMessage = err instanceof Error ? err.message : '未知错误';
+      Alert.alert('错误', `分享音频失败：${errorMessage}`);
+    }
+  };
+
+  const handleFree = async () => {
+    try {
+      if (streaming) {
+        resetStreamingState(true);
+      }
+      if (soundInstance) {
+        soundInstance.release();
+        setSoundInstance(null);
+        setIsPlaying(false);
+      }
+      const engine = ttsEngineRef.current;
+      if (engine) {
+        await engine.destroy();
+        ttsEngineRef.current = null;
+      }
+      clearTtsCache();
+      setCurrentModelFolder(null);
+      setInitResult(null);
+      setDetectedModels([]);
+      setSelectedModelType(null);
+      setModelInfo(null);
+      setGeneratedAudio(null);
+      setGeneratedSubtitles(null);
+      setSubtitleEstimated(true);
+      setSavedAudioPath(null);
+      setSavedSubtitlePath(null);
+      setError(null);
+      Alert.alert('Success', 'TTS model released');
+    } catch (err) {
+      console.error('Release error:', err);
+      Alert.alert('错误', '释放 TTS 资源失败');
+    }
+  };
+
+  return (
+    <SafeAreaView style={styles.container} edges={['bottom']}>
+      <View style={styles.body}>
+        <ScrollView
+          style={styles.scrollView}
+          contentContainerStyle={styles.scrollContent}
+        >
+          {currentModelFolder != null && (
+            <TouchableOpacity
+              style={styles.cleanupButton}
+              onPress={handleFree}
+              disabled={loading}
+            >
+              <Text style={styles.cleanupButtonText}>释放模型</Text>
+            </TouchableOpacity>
+          )}
+          {/* Header */}
+          <View style={styles.header}>
+            <Ionicons name="volume-high" size={48} style={styles.icon} />
+            <Text style={styles.title}>Text-to-Speech Demo</Text>
+            <Text style={styles.subtitle}>
+              使用离线 TTS 模型将文字转为语音
+            </Text>
+          </View>
+
+          {/* Section 1: Initialize Model */}
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>1. 初始化 TTS 模型</Text>
+            <Text style={styles.sectionDescription}>
+              选择要加载的 TTS 模型：
+            </Text>
+            {loadingModels ? (
+              <View style={styles.loadingContainer}>
+                <ActivityIndicator size="small" color="#007AFF" />
+                <Text style={styles.loadingText}>Loading models...</Text>
+              </View>
+            ) : availableModels.length === 0 ? (
+              <View style={styles.resultContainer}>
+                <Text style={styles.errorText}>
+                  No TTS models found. See TTS_MODEL_SETUP.md
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.buttonGroup}>
+                {availableModels.map((modelFolder) => {
+                  const isInitializingOther =
+                    initializingModel !== null &&
+                    initializingModel !== modelFolder;
+                  const isDisabled =
+                    isInitializingOther ||
+                    (loading && initializingModel !== modelFolder);
+                  return (
+                    <TouchableOpacity
+                      key={modelFolder}
+                      style={[
+                        styles.modelButton,
+                        currentModelFolder === modelFolder &&
+                          styles.modelButtonActive,
+                        isDisabled && styles.modelButtonDisabled,
+                      ]}
+                      onPress={() => {
+                        if (isDisabled) return;
+                        handleInitialize(modelFolder);
+                      }}
+                      disabled={isDisabled}
+                    >
+                      <Text
+                        style={[
+                          styles.modelButtonText,
+                          currentModelFolder === modelFolder &&
+                            styles.modelButtonTextActive,
+                          isDisabled && styles.modelButtonTextDisabled,
+                        ]}
+                      >
+                        {getModelDisplayName(modelFolder)}
+                      </Text>
+                      {(() => {
+                        const sizeHintInfo = getSizeHint(modelFolder);
+                        const qualityHintInfo = getQualityHint(modelFolder);
+
+                        return (
+                          <View style={styles.modelHintRow}>
+                            <View style={styles.modelHintGroup}>
+                              <Ionicons
+                                name={sizeHintInfo.iconName as any}
+                                size={12}
+                                color={sizeHintInfo.iconColor}
+                              />
+                              <Text style={styles.modelHintText}>
+                                {sizeHintInfo.tier}
+                              </Text>
+                            </View>
+
+                            <View style={styles.modelHintGroup}>
+                              <Ionicons
+                                name={qualityHintInfo.iconName as any}
+                                size={12}
+                                color={qualityHintInfo.iconColor}
+                              />
+                              <Text style={styles.modelHintText}>
+                                {qualityHintInfo.text.split(',')[0]}
+                              </Text>
+                            </View>
+                          </View>
+                        );
+                      })()}
+                      <Text style={styles.modelButtonSubtext}>
+                        {modelFolder}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            )}
+
+            {loading && (
+              <View style={styles.loadingContainer}>
+                <ActivityIndicator size="large" color="#007AFF" />
+                <Text style={styles.loadingText}>正在初始化模型…</Text>
+              </View>
+            )}
+
+            {initResult && (
+              <View style={styles.resultContainer}>
+                <Text style={styles.resultText}>{initResult}</Text>
+              </View>
+            )}
+          </View>
+
+          {/* Section 2: Select Model Type */}
+          {detectedModels.length > 0 && (
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>2. 选择模型类型</Text>
+              {detectedModels.length > 1 ? (
+                <>
+                  <Text style={styles.sectionDescription}>
+                    检测到多种模型类型，请选择其一：
+                  </Text>
+                  <View style={styles.detectedModelsContainer}>
+                    {detectedModels.map((model) => (
+                      <TouchableOpacity
+                        key={model.type}
+                        style={[
+                          styles.detectedModelButton,
+                          selectedModelType === model.type &&
+                            styles.detectedModelButtonActive,
+                        ]}
+                        onPress={() => setSelectedModelType(model.type)}
+                      >
+                        <Text
+                          style={[
+                            styles.detectedModelButtonText,
+                            selectedModelType === model.type &&
+                              styles.detectedModelButtonTextActive,
+                          ]}
+                        >
+                          {model.type}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              ) : (
+                <View style={styles.rowAlignCenter}>
+                  <Ionicons
+                    name="checkmark-circle"
+                    size={16}
+                    color="#34C759"
+                    style={styles.iconInline}
+                  />
+                  <Text style={styles.autoSelectedText}>
+                    已自动选择：{selectedModelType}
+                  </Text>
+                </View>
+              )}
+            </View>
+          )}
+
+          {/* Section 3: Model Info */}
+          {modelInfo && (
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>模型信息</Text>
+              <View style={styles.infoContainer}>
+                <Text style={styles.infoText}>
+                  采样率：{modelInfo?.sampleRate ?? 0} Hz
+                </Text>
+                <Text style={styles.infoText}>
+                  说话人数：{modelInfo?.numSpeakers ?? 0}
+                </Text>
+              </View>
+            </View>
+          )}
+
+          {/* Section 4: Generate Speech - always visible */}
+          <>
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>3. 生成语音</Text>
+
+              <Text style={styles.inputLabel}>待合成文字：</Text>
+              <TextInput
+                style={styles.textInput}
+                value={inputText}
+                onChangeText={setInputText}
+                placeholder="输入要合成的文字…"
+                multiline
+                numberOfLines={3}
+              />
+
+              <View style={styles.generateActionsSpacer} />
+              <TouchableOpacity
+                style={[
+                  styles.generateButton,
+                  generating && styles.buttonDisabled,
+                ]}
+                onPress={handleGenerate}
+                disabled={generating}
+              >
+                {generating ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.generateButtonText}>生成语音</Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.generateButtonSecondary,
+                  generating && styles.buttonDisabled,
+                ]}
+                onPress={handleGenerateWithTimestamps}
+                disabled={generating}
+              >
+                {generating ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.generateButtonText}>
+                    生成并带时间戳
+                  </Text>
+                )}
+              </TouchableOpacity>
+
+              <View style={styles.streamControls}>
+                <TouchableOpacity
+                  style={[
+                    styles.streamButton,
+                    streaming && styles.buttonDisabled,
+                  ]}
+                  onPress={handleStartStreaming}
+                  disabled={streaming}
+                >
+                  <Text style={styles.generateButtonText}>Start Streaming</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.cancelStreamButton,
+                    !streaming && styles.buttonDisabled,
+                  ]}
+                  onPress={handleCancelStreaming}
+                  disabled={!streaming}
+                >
+                  <Text style={styles.generateButtonText}>Stop Streaming</Text>
+                </TouchableOpacity>
+              </View>
+
+              {streaming && (
+                <>
+                  <Text style={styles.streamInfoText}>
+                    Streaming... {Math.round((streamProgress ?? 0) * 100)}% (
+                    {streamSampleCount} samples)
+                  </Text>
+                  <Text style={styles.streamInfoText}>
+                    Further input in the text field will be read aloud
+                    automatically (live mode).
+                  </Text>
+                </>
+              )}
+            </View>
+          </>
+
+          {/* Section 5: Results */}
+          {generatedAudio && (
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>已生成音频</Text>
+              <View style={styles.resultContainer}>
+                <Text style={styles.resultText}>
+                  Samples: {generatedAudio.samples.length.toLocaleString()}
+                </Text>
+                <Text style={styles.resultText}>
+                  Sample Rate: {generatedAudio.sampleRate} Hz
+                </Text>
+                <Text style={styles.resultText}>
+                  Duration:{' '}
+                  {(
+                    generatedAudio.samples.length / generatedAudio.sampleRate
+                  ).toFixed(2)}{' '}
+                  seconds
+                </Text>
+              </View>
+
+              {/* Audio Controls */}
+              <View style={styles.audioControls}>
+                <TouchableOpacity
+                  style={[
+                    styles.audioButton,
+                    styles.saveButton,
+                    saving && styles.buttonDisabled,
+                  ]}
+                  onPress={handleSaveTemporary}
+                  disabled={saving}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <View style={styles.rowAlignCenter}>
+                      <Ionicons
+                        name="save-outline"
+                        size={16}
+                        color="#fff"
+                        style={styles.iconInline}
+                      />
+                      <Text style={styles.audioButtonText}>临时保存</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.audioButton,
+                    styles.saveButton,
+                    saving && styles.buttonDisabled,
+                  ]}
+                  onPress={handleSaveAudio}
+                  disabled={saving}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <View style={styles.rowAlignCenter}>
+                      <Ionicons
+                        name="folder-outline"
+                        size={16}
+                        color="#fff"
+                        style={styles.iconInline}
+                      />
+                      <Text style={styles.audioButtonText}>保存到文件夹</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+
+                {savedAudioPath && (
+                  <>
+                    <TouchableOpacity
+                      style={[styles.audioButton, styles.playButton]}
+                      onPress={handlePlayAudio}
+                      disabled={loadingSound}
+                    >
+                      {loadingSound ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <View style={styles.rowAlignCenter}>
+                          <Ionicons
+                            name={isPlaying ? 'pause' : 'play'}
+                            size={16}
+                            color="#fff"
+                            style={styles.iconInline}
+                          />
+                          <Text style={styles.audioButtonText}>
+                            {isPlaying ? '暂停' : '播放'}
+                          </Text>
+                        </View>
+                      )}
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.audioButton, styles.stopButton]}
+                      onPress={handleStopAudio}
+                    >
+                      <View style={styles.rowAlignCenter}>
+                        <Ionicons
+                          name="stop"
+                          size={16}
+                          color="#fff"
+                          style={styles.iconInline}
+                        />
+                        <Text style={styles.audioButtonText}>Stop</Text>
+                      </View>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.audioButton, styles.shareButton]}
+                      onPress={handleShareAudio}
+                    >
+                      <View style={styles.rowAlignCenter}>
+                        <Ionicons
+                          name="share-social"
+                          size={16}
+                          color="#fff"
+                          style={styles.iconInline}
+                        />
+                        <Text style={styles.audioButtonText}>分享</Text>
+                      </View>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+
+              {savedAudioPath && (
+                <Text style={styles.savedPathText}>
+                  Saved: {getDisplayPath(savedAudioPath).split('/').pop()}
+                  {'\n'}
+                  {getDisplayPath(savedAudioPath)}
+                </Text>
+              )}
+            </View>
+          )}
+
+          {generatedSubtitles && (
+            <View style={styles.section}>
+              <Text style={styles.sectionTitle}>字幕 / 时间戳</Text>
+              <Text style={styles.sectionDescription}>
+                {subtitleEstimated
+                  ? '根据输出时长估算的词级时间戳。'
+                  : '模型提供的时间戳。'}
+              </Text>
+              <View style={styles.resultContainer}>
+                {generatedSubtitles.map((item, index) => (
+                  <Text key={`${item.text}-${index}`} style={styles.resultText}>
+                    {item.text} {item.start.toFixed(2)}s - {item.end.toFixed(2)}
+                    s
+                  </Text>
+                ))}
+              </View>
+              <View style={styles.subtitleActions}>
+                <TouchableOpacity
+                  style={[styles.audioButton, styles.exportButton]}
+                  onPress={handleShareSrt}
+                  disabled={saving}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.audioButtonText}>分享 SRT</Text>
+                  )}
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.audioButton, styles.saveSubtitleButton]}
+                  onPress={handleSaveSrtToFolder}
+                  disabled={saving}
+                >
+                  {saving ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.audioButtonText}>保存 SRT</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+              {savedSubtitlePath && (
+                <Text style={styles.savedPathText}>
+                  字幕：
+                  {getDisplayPath(savedSubtitlePath).split('/').pop()}
+                  {'\n'}
+                  {getDisplayPath(savedSubtitlePath)}
+                </Text>
+              )}
+            </View>
+          )}
+
+          {/* Error Display */}
+          {error && (
+            <View style={styles.errorContainer}>
+              <Text style={styles.errorText}>{error}</Text>
+            </View>
+          )}
+
+          {/* Footer */}
+          <View style={styles.footer}>
+            <View style={styles.rowAlignCenter}>
+              <Ionicons name="bulb" size={16} style={styles.iconInline} />
+              <Text style={styles.footerText}>
+                Tip: Models must be placed in assets/models/ directory
+              </Text>
+            </View>
+          </View>
+        </ScrollView>
+      </View>
+    </SafeAreaView>
+  );
+}
